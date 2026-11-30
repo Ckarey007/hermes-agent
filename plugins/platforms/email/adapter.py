@@ -581,7 +581,7 @@ class EmailAdapter(BasePlatformAdapter):
             return None
         return baseline, [str(u).encode() for u in above]
 
-    def _persist_baseline(self, uidvalidity: str, unconsumed: Sequence[bytes] = ()) -> None:
+    def _persist_baseline(self, uidvalidity: str, unconsumed: Optional[Sequence[bytes]] = None) -> None:
         """Store the boundary so the next process resumes where this one left off, not at the mailbox.
 
         Best effort: a read-only home must not stop polling.
@@ -593,10 +593,13 @@ class EmailAdapter(BasePlatformAdapter):
         handled = {int(u) for u in self._seen_uids if u.isdigit()}
         # Never move the boundary past a UID this poll left unconsumed: a transient per-UID refusal
         # is retried next round, and a restart must not turn that retry into a skip.
-        pending = [int(u) for u in unconsumed if u.isdigit()]
-        baseline = min(pending) - 1 if pending else max([self._baseline, *handled])
+        # Connecting or losing a search cannot confirm whether an earlier gap was filled.
+        baseline = self._baseline
+        if unconsumed is not None:
+            pending = [int(u) for u in unconsumed if u.isdigit()]
+            baseline = min(pending) - 1 if pending else max([baseline, *handled])
+            self._baseline = baseline
         above = sorted(u for u in handled if u > baseline)
-        self._baseline = baseline
         if (baseline, above) == self._persisted_baseline:
             return
         path = _seen_uids_state_path(self._address)
@@ -808,11 +811,12 @@ class EmailAdapter(BasePlatformAdapter):
         results = []
         uidvalidity = ""
         unconsumed: list[bytes] = []
+        completed_search = False
         try:
             with self._inbox() as imap:
                 uidvalidity = _imap_field(imap, "UIDVALIDITY")
-                status, data = imap.uid("search", None, "UNSEEN")
-                for uid in (data[0].split() if status == "OK" and data and data[0] else []):
+                search_status, data = imap.uid("search", None, "UNSEEN")
+                for uid in (data[0].split() if search_status == "OK" and data and data[0] else []):
                     if uid in self._seen_uids or self._is_history(uid):
                         continue
                     header_status, header_data = imap.uid("fetch", uid, _PREAUTH_FETCH)
@@ -853,6 +857,7 @@ class EmailAdapter(BasePlatformAdapter):
                         continue
                     if parsed is not None:
                         results.append(parsed)
+                completed_search = search_status == "OK"
         except Exception as e:
             # _close_imap guarantees the socket dies even when logout() raises IMAP4.abort on a broken
             # connection (#79889).
@@ -860,7 +865,7 @@ class EmailAdapter(BasePlatformAdapter):
             self._last_fetch_failed, self._last_fetch_error = True, str(e)
         # Keep the reconnect snapshot current so a mid-outage adapter recreation does not re-dispatch messages already processed.
         self._seen_uids_snapshot[self._address] = set(self._seen_uids)
-        self._persist_baseline(uidvalidity, unconsumed)
+        self._persist_baseline(uidvalidity, unconsumed if completed_search else None)
         return results
 
     def _message_metadata(self, uid: bytes, msg: email_lib.message.Message) -> Optional[dict[str, Any]]:

@@ -1108,13 +1108,13 @@ class TestSeenUidsSurviveProcessRestart(unittest.TestCase):
         return mail
 
     @staticmethod
-    def _poll(adapter, unseen, payloads):
+    def _poll(adapter, unseen, payloads, *, search_status="OK"):
         mock_imap = MagicMock()
         mock_imap.response.side_effect = lambda code: {"UIDVALIDITY": ("UIDVALIDITY", [b"42"])}.get(code, (code, [b"0"]))
 
         def uid_handler(command, *args):
             if command == "search":
-                return ("OK", [unseen])
+                return (search_status, [unseen])
             uid = args[0]
             if uid in payloads:
                 return ("OK", [(uid, payloads[uid])])
@@ -1185,8 +1185,14 @@ class TestSeenUidsSurviveProcessRestart(unittest.TestCase):
         # that retry into a skip; it is kept above the boundary instead.
         self.assertEqual(adapter._baseline, 10)
         self.assertFalse(adapter._is_history(b"11"))
-        self.assertEqual(refused["Subject"], "Refused")
         self._restart(adapter)
+
+        resumed = self._make_adapter()
+        self.assertTrue(self._connect(resumed, uidnext=13, exists=12)[0])
+        self._poll(resumed, b"", {}, search_status="NO")  # A failed search gives no evidence about UID 11.
+        results, _ = self._poll(resumed, b"11 12", {b"11": refused.as_bytes(), b"12": delivered.as_bytes()})
+        self.assertEqual([message["uid"] for message in results], [b"11"])
+        self._restart(resumed)
 
     def test_renumbered_mailbox_ignores_the_stale_boundary(self):
         from plugins.platforms.email.adapter import EmailAdapter
